@@ -1,247 +1,505 @@
-"""
-========================================================================================
-ACTIVITY PHASE RECOGNITION PIPELINE 
-
-TASKS EVALUATED:
-1. Binary: Baseline vs. 2-Back Part 1 (B vs. 2B1)
-2. Binary: Baseline vs. 2-Back Part 2 (B vs. 2B2)
-3. Binary: Baseline vs. 2-Back Whole  (B vs. 2BW)
-4. Binary: Baseline vs. Speech/Rest   (B vs. SR)
-
-
-MODALITIES & FEATURE SETS:
-- HRV (PPG): All Features & Top 20% Features
-- EDA:       All Features & Top 20% Features
-- Fused:     All Features & Top 20% Features
-
-VALIDATION:
-- Leave-One-Participant-Out (LOPO): each fold tests all windows from one participant
-  and trains on windows from all remaining participants
-- In-fold median imputation
-- In-fold feature selection (SelectKBest via ANOVA F-value)
-- Random Forest Classifier (100 estimators, max_depth=12)
-========================================================================================
-"""
-
 import os
-import sys
 import warnings
 import numpy as np
 import pandas as pd
+
+from sklearn.pipeline import make_pipeline
+from sklearn.impute import SimpleImputer
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.feature_selection import SelectKBest, f_classif
-from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import (
-    accuracy_score, balanced_accuracy_score, f1_score, roc_auc_score
+    accuracy_score,
+    balanced_accuracy_score,
+    f1_score,
+    roc_auc_score,
 )
 
 warnings.filterwarnings("ignore")
 
-# -------------------------------------------------------------------------
-# 1. PATH CONFIGURATION & DATA LOADING
-# -------------------------------------------------------------------------
-DATA_DIR    = r"C:\Users\Admin\Downloads\Step1"
-ROSTER_PATH = r"C:\Users\Admin\Downloads\Selected_Participants_Combined_Phase_Features\participants_145_self_report.csv"
+# ================================================================
+# CONFIGURATION
+# ================================================================
 
-# Load participant roster (144 participants)
-roster = pd.read_csv(ROSTER_PATH)
-roster_pts = set(roster["Participant"].astype(str).str.strip().str.upper().unique())
+DATA_DIR = r"C:\Users\Admin\Downloads\Step1"
 
-def load_phase_df(filename):
+ROSTER_FILE = (
+    r"C:\Users\Admin\Downloads"
+    r"\Selected_Participants_Combined_Phase_Features"
+    r"\participants_145_self_report.csv"
+)
 
-    filepath = os.path.join(DATA_DIR, filename)
-    df = pd.read_csv(filepath)
-    df["Participant"] = df["Participant"].astype(str).str.strip().str.upper()
-    df = df[df["Participant"].isin(roster_pts)].copy()
+TOP20_EDA_FILE = os.path.join(
+    DATA_DIR,
+    "top20_EDA.csv",
+)
+
+TOP20_PPG_FILE = os.path.join(
+    DATA_DIR,
+    "top20_PPG.csv",
+)
+
+OUTPUT_DIR = os.path.join(
+    DATA_DIR,
+    "Activity_Phase_Recognition_Output",
+)
+
+os.makedirs(
+    OUTPUT_DIR,
+    exist_ok=True,
+)
+
+OUTPUT_FILE = os.path.join(
+    OUTPUT_DIR,
+    "Activity_Phase_Recognition_"
+    "5Fold_StratifiedGroup_ParticipantMean.csv",
+)
+
+N_SPLITS = 5
+SEED = 42
+
+
+# ================================================================
+# LOAD PARTICIPANTS
+# ================================================================
+
+roster = pd.read_csv(ROSTER_FILE)
+
+participant_ids = set(
+    roster["Participant"]
+    .astype(str)
+    .str.strip()
+    .str.upper()
+)
+
+
+def load_phase(filename, phase_label):
+    path = os.path.join(DATA_DIR, filename)
+    df = pd.read_csv(path)
+
+    df["Participant"] = (
+        df["Participant"]
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    )
+
+    df = df[
+        df["Participant"].isin(participant_ids)
+    ].copy()
+
+    df["Phase_Label"] = phase_label
+
     return df
 
-b_raw  = load_phase_df("Baseline.csv")
-tb_raw = load_phase_df("2backPart12.csv")
-sr_raw = load_phase_df("SpeechRest.csv")
 
-# -------------------------------------------------------------------------
-# 2. FEATURE IDENTIFICATION (PPG, EDA, FUSED)
-# -------------------------------------------------------------------------
-meta_cols = {
-    "Participant", "Phase", "EDA_Source_File", "Window_Index", "Window_Start_sec",
-    "Window_End_sec", "Condition", "Window_Start", "Window_End", "Phase_Label"
+baseline = load_phase(
+    "Baseline.csv",
+    "Baseline",
+)
+
+two_back = load_phase(
+    "2backPart12.csv",
+    "2BackWhole",
+)
+
+speech_rest = load_phase(
+    "SpeechRest.csv",
+    "SpeechRest",
+)
+
+condition = (
+    speech_rest["Condition"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
+)
+
+speech = speech_rest[
+    condition == "stressed"
+].copy()
+
+speech["Phase_Label"] = "Speech"
+
+rest = speech_rest[
+    condition == "control"
+].copy()
+
+rest["Phase_Label"] = "Rest"
+
+two_back_part1 = two_back[
+    two_back["Phase"] == "2BackPart1"
+].copy()
+
+two_back_part1["Phase_Label"] = "2BackPart1"
+
+
+two_back_part2 = two_back[
+    two_back["Phase"] == "2BackPart2"
+].copy()
+
+two_back_part2["Phase_Label"] = "2BackPart2"
+
+
+phase_data = {
+    "Baseline": baseline,
+    "2BackPart1": two_back_part1,
+    "2BackPart2": two_back_part2,
+    "2BackWhole": two_back,
+    "Speech": speech,
+    "Rest": rest,
 }
 
-common_cols = set(b_raw.columns).intersection(set(tb_raw.columns)).intersection(set(sr_raw.columns)) - meta_cols
 
-# Separate EDA features from PPG/HRV features
-eda_features = sorted([c for c in common_cols if not (c.startswith("HRV_") or c.startswith("HR_") or c.startswith("PPI_"))])
-ppg_features = sorted([c for c in common_cols if (c.startswith("HRV_") or c.startswith("HR_") or c.startswith("PPI_"))])
-fused_features = eda_features + ppg_features
+# ================================================================
+# IDENTIFY ALL FEATURES
+# ================================================================
 
-print(f"Features Identified: EDA = {len(eda_features)}, PPG = {len(ppg_features)}, Fused = {len(fused_features)}")
+meta_columns = {
+    "Participant",
+    "Phase",
+    "Phase_Label",
+    "Condition",
+    "EDA_Source_File",
+    "Window_Index",
+    "Window_Start_sec",
+    "Window_End_sec",
+    "Window_Start",
+    "Window_End",
+}
 
-# -------------------------------------------------------------------------
-# 3. CONSTRUCT EVALUATION TASKS
-# -------------------------------------------------------------------------
-b_raw["Phase_Label"]  = "Baseline"
-sr_raw["Phase_Label"] = "SpeechRest"
-tb_raw["Phase_Label"] = "2BackWhole"
+common_columns = set.intersection(
+    *[
+        set(frame.columns)
+        for frame in phase_data.values()
+    ]
+)
 
-tb_p1 = tb_raw[tb_raw["Phase"] == "2BackPart1"].copy()
-tb_p1["Phase_Label"] = "2BackPart1"
+common_columns = common_columns - meta_columns
 
-tb_p2 = tb_raw[tb_raw["Phase"] == "2BackPart2"].copy()
-tb_p2["Phase_Label"] = "2BackPart2"
+all_eda_features = sorted(
+    [
+        col
+        for col in common_columns
+        if not (
+            col.startswith("HRV_")
+            or col.startswith("HR_")
+            or col.startswith("PPI_")
+        )
+    ]
+)
+
+all_ppg_features = sorted(
+    [
+        col
+        for col in common_columns
+        if (
+            col.startswith("HRV_")
+            or col.startswith("HR_")
+            or col.startswith("PPI_")
+        )
+    ]
+)
+
+
+# ================================================================
+# LOAD EXISTING TOP-20% FEATURES
+# ================================================================
+
+top20_eda = pd.read_csv(
+    TOP20_EDA_FILE
+)["Feature"].dropna().astype(str).tolist()
+
+top20_ppg = pd.read_csv(
+    TOP20_PPG_FILE
+)["Feature"].dropna().astype(str).tolist()
+
+
+# Check that selected features exist in the phase files.
+for feature in top20_eda + top20_ppg:
+    for phase_name, phase_df in phase_data.items():
+        if feature not in phase_df.columns:
+            raise KeyError(
+                f"{feature} is missing from {phase_name}.csv"
+            )
+
+
+# ================================================================
+# FEATURE SETS FOR TABLE PANELS
+# ================================================================
+
+feature_sets = {
+    "PPG/HRV": {
+        "All Features": all_ppg_features,
+        "Top 20%": top20_ppg,
+    },
+    "EDA": {
+        "All Features": all_eda_features,
+        "Top 20%": top20_eda,
+    },
+    "Fused": {
+        "All Features": (
+            all_ppg_features + all_eda_features
+        ),
+        "Top 20%": (
+            top20_ppg + top20_eda
+        ),
+    },
+}
+
+
+# ================================================================
+# MEAN OF ALL WINDOWS PER PARTICIPANT AND PHASE
+# ================================================================
+
+def participant_phase_mean(
+    df,
+    feature_columns,
+):
+    work = df.copy()
+
+    for feature in feature_columns:
+        work[feature] = pd.to_numeric(
+            work[feature],
+            errors="coerce",
+        )
+
+    work[feature_columns] = work[
+        feature_columns
+    ].replace(
+        [np.inf, -np.inf],
+        np.nan,
+    )
+
+    return (
+        work.groupby(
+            ["Participant", "Phase_Label"],
+            as_index=False,
+        )[feature_columns]
+        .mean()
+    )
+
+
+# ================================================================
+# CLASSIFICATION TASKS
+# ================================================================
 
 tasks = {
-    "Baseline vs 2BackPart1": pd.concat([b_raw, tb_p1], ignore_index=True),
-    "Baseline vs 2BackPart2": pd.concat([b_raw, tb_p2], ignore_index=True),
-    "Baseline vs 2BackWhole": pd.concat([b_raw, tb_raw], ignore_index=True),
-    "Baseline vs SpeechRest": pd.concat([b_raw, sr_raw], ignore_index=True),
+    "Baseline vs 2BackPart1": [
+        "Baseline",
+        "2BackPart1",
+    ],
+    "Baseline vs 2BackPart2": [
+        "Baseline",
+        "2BackPart2",
+    ],
+    "Baseline vs 2BackWhole": [
+        "Baseline",
+        "2BackWhole",
+    ],
+    "Baseline vs Speech": [
+    "Baseline",
+    "Speech",
+],
 
+"Baseline vs Rest": [
+    "Baseline",
+    "Rest",
+],
 }
 
-modalities = {
-    "HRV": ppg_features,
-    "EDA": eda_features,
-    "Fused": fused_features
-}
 
-# -------------------------------------------------------------------------
-# 4. CROSS-VALIDATION LOOP (LOPO on Participants; retain all windows)
-# -------------------------------------------------------------------------
-def main():
-    results = []
+# ================================================================
+# RUN PIPELINE
+# ================================================================
 
-    for task_name, task_df in tasks.items():
-        print(f"\n================================================================================")
-        print(f"TASK: {task_name} (Total Windows: {len(task_df)})")
-        print(f"================================================================================")
+results = []
 
-        unique_labels = sorted(task_df["Phase_Label"].unique())
-        label_to_idx  = {lbl: i for i, lbl in enumerate(unique_labels)}
-        y_all         = task_df["Phase_Label"].map(label_to_idx).values
-        groups        = task_df["Participant"].values
-        is_multiclass = len(unique_labels) > 2
+for task_name, phase_labels in tasks.items():
 
-        for mod_name, feat_cols in modalities.items():
-            X_all = task_df[feat_cols].apply(
-    pd.to_numeric, errors="coerce"
-).to_numpy(dtype=np.float64)
+    print("\n" + "=" * 80)
+    print(task_name)
+    print("=" * 80)
 
-# Convert Inf and -Inf to NaN
-            X_all[~np.isfinite(X_all)] = np.nan
-            n_feats = len(feat_cols)
-            k_top20 = max(1, int(np.round(n_feats * 0.20)))
+    task_windows = pd.concat(
+        [
+            phase_data[phase]
+            for phase in phase_labels
+        ],
+        ignore_index=True,
+    )
 
-            feature_sets = [
-                ("All Features", n_feats),
-                (f"Top 20% ({k_top20})", k_top20)
-            ]
+    label_map = {
+        phase_labels[0]: 0,
+        phase_labels[1]: 1,
+    }
 
-            for f_label, k_feat in feature_sets:
-                # Keep every window. Leave all windows from one participant out together.
-                logo = LeaveOneGroupOut()
-                fold_acc, fold_bacc, fold_f1, fold_auc = [], [], [], []
+    for modality, selections in feature_sets.items():
 
-                for fold_idx, (tr_idx, te_idx) in enumerate(logo.split(X_all, y_all, groups=groups)):
-                    X_tr, y_tr = X_all[tr_idx].copy(), y_all[tr_idx].copy()
-                    X_te, y_te = X_all[te_idx].copy(), y_all[te_idx].copy()
+        for selection_name, features in selections.items():
 
-                    # In-fold median imputation
-                    
-# ---------------------------------------------------------
-# Robust in-fold preprocessing: NaN, Inf, huge values
-# ---------------------------------------------------------
+            if not features:
+                continue
 
-# Convert all non-finite values to NaN
-                    X_tr[~np.isfinite(X_tr)] = np.nan
-                    X_te[~np.isfinite(X_te)] = np.nan
+            # Mean of all windows for each participant and phase.
+            participant_data = participant_phase_mean(
+                task_windows,
+                features,
+            )
 
-                    # Prevent overflow inside sklearn's float32 conversion
-                    FLOAT32_LIMIT = 1e30
+            participant_data["Label"] = (
+                participant_data["Phase_Label"]
+                .map(label_map)
+            )
 
-                    X_tr = np.clip(X_tr, -FLOAT32_LIMIT, FLOAT32_LIMIT)
-                    X_te = np.clip(X_te, -FLOAT32_LIMIT, FLOAT32_LIMIT)
-
-                    # Calculate medians ONLY from training data
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", RuntimeWarning)
-                        col_meds = np.nanmedian(X_tr, axis=0)
-
-                    # Entirely missing training features -> median = 0
-                    col_meds = np.where(np.isfinite(col_meds), col_meds, 0.0)
-
-                    # Impute training data
-                    nan_tr = np.isnan(X_tr)
-                    X_tr[nan_tr] = np.take(col_meds, np.where(nan_tr)[1])
-
-                    # Impute test data using training medians
-                    nan_te = np.isnan(X_te)
-                    X_te[nan_te] = np.take(col_meds, np.where(nan_te)[1])
-
-                    # Final safety check
-                    assert np.isfinite(X_tr).all(), "Non-finite values remain in X_tr"
-                    assert np.isfinite(X_te).all(), "Non-finite values remain in X_te"
-
-                    # In-fold feature selection if Top 20%
-                    if k_feat < n_feats:
-                        selector = SelectKBest(score_func=f_classif, k=k_feat)
-                        X_tr = selector.fit_transform(X_tr, y_tr)
-                        X_te = selector.transform(X_te)
-
-                    # Random Forest Classifier
-                    clf = RandomForestClassifier(
-                        n_estimators=100,
-                        max_depth=12,
-                        random_state=42,
-                        class_weight="balanced",
-                        n_jobs=-1
-                    )
-                    clf.fit(X_tr, y_tr)
-
-                    preds = clf.predict(X_te)
-                    probs = clf.predict_proba(X_te)
-
-                    fold_acc.append(accuracy_score(y_te, preds))
-                    fold_bacc.append(balanced_accuracy_score(y_te, preds))
-                    fold_f1.append(f1_score(y_te, preds, average="weighted", zero_division=0))
-
-                    try:
-                        if is_multiclass:
-                            fold_auc.append(roc_auc_score(y_te, probs, multi_class="ovr", average="weighted"))
-                        else:
-                            fold_auc.append(roc_auc_score(y_te, probs[:, 1]))
-                    except Exception:
-                        fold_auc.append(np.nan)
-
-                mean_acc, std_acc   = np.mean(fold_acc), np.std(fold_acc)
-                mean_bacc, std_bacc = np.mean(fold_bacc), np.std(fold_bacc)
-                mean_f1, std_f1     = np.mean(fold_f1), np.std(fold_f1)
-                mean_auc, std_auc   = np.nanmean(fold_auc), np.nanstd(fold_auc)
-
-                print(
-                    f"  {mod_name:6s} | {f_label:14s} | "
-                    f"Acc: {mean_acc:.3f} ± {std_acc:.3f} | "
-                    f"F1: {mean_f1:.3f} ± {std_f1:.3f} | "
-                    f"AUC: {mean_auc:.3f} ± {std_auc:.3f}"
+            if participant_data["Label"].isna().any():
+                raise ValueError(
+                    f"Invalid phase label found in {task_name}"
                 )
 
-                results.append({
-                    "Comparison_Task": task_name,
-                    "Modality": mod_name,
-                    "Feature_Selection": f_label,
-                    "Number_Features": k_feat,
-                    "Accuracy_Mean": mean_acc,
-                    "Accuracy_Std": std_acc,
-                    "Balanced_Accuracy_Mean": mean_bacc,
-                    "Balanced_Accuracy_Std": std_bacc,
-                    "Weighted_F1_Mean": mean_f1,
-                    "Weighted_F1_Std": std_f1,
-                    "ROC_AUC_Mean": mean_auc,
-                    "ROC_AUC_Std": std_auc
+            X = participant_data[
+                features
+            ].to_numpy(dtype=float)
+
+            y = participant_data[
+                "Label"
+            ].to_numpy(dtype=int)
+
+            groups = participant_data[
+                "Participant"
+            ].to_numpy()
+
+            cv = StratifiedGroupKFold(
+                n_splits=N_SPLITS,
+                shuffle=True,
+                random_state=SEED,
+            )
+
+            fold_scores = []
+
+            for train_idx, test_idx in cv.split(
+                X,
+                y,
+                groups,
+            ):
+                model = make_pipeline(
+                    SimpleImputer(
+                        strategy="median"
+                    ),
+                    RandomForestClassifier(
+                        n_estimators=100,
+                        max_depth=12,
+                        class_weight="balanced",
+                        random_state=SEED,
+                        n_jobs=-1,
+                    ),
+                )
+
+                model.fit(
+                    X[train_idx],
+                    y[train_idx],
+                )
+
+                predictions = model.predict(
+                    X[test_idx]
+                )
+
+                probabilities = model.predict_proba(
+                    X[test_idx]
+                )[:, 1]
+
+                fold_scores.append({
+                    "Accuracy": accuracy_score(
+                        y[test_idx],
+                        predictions,
+                    ),
+                    "Balanced_Accuracy": (
+                        balanced_accuracy_score(
+                            y[test_idx],
+                            predictions,
+                        )
+                    ),
+                    "F1_Weighted": f1_score(
+                        y[test_idx],
+                        predictions,
+                        average="weighted",
+                        zero_division=0,
+                    ),
+                    "ROC_AUC": roc_auc_score(
+                        y[test_idx],
+                        probabilities,
+                    ),
                 })
 
-    df_out = pd.DataFrame(results)
-    out_path = "Activity_Phase_Recognition_Performance_LOPO_AllWindows.csv"
-    df_out.to_csv(out_path, index=False)
-    print(f"\nSaved Activity Recognition results to {out_path}")
+            score_df = pd.DataFrame(
+                fold_scores
+            )
 
-if __name__ == "__main__":
-    main()
+            record = {
+                "Task": task_name,
+                "Modality": modality,
+                "Feature_Selection": selection_name,
+                "N_Features": len(features),
+                "N_Participant_Phase_Rows": len(
+                    participant_data
+                ),
+            }
+
+            for metric in [
+                "Accuracy",
+                "Balanced_Accuracy",
+                "F1_Weighted",
+                "ROC_AUC",
+            ]:
+                mean_value = score_df[
+                    metric
+                ].mean()
+
+                sd_value = score_df[
+                    metric
+                ].std()
+
+                record[
+                    f"{metric}_Mean"
+                ] = mean_value
+
+                record[
+                    f"{metric}_SD"
+                ] = sd_value
+
+                record[
+                    f"{metric}_Mean_SD"
+                ] = (
+                    f"{mean_value:.3f} "
+                    f"± "
+                    f"{sd_value:.3f}"
+                )
+
+            results.append(record)
+
+            print(
+                f"{modality:8s} | "
+                f"{selection_name:12s} | "
+                f"Features={len(features):3d} | "
+                f"BA="
+                f"{record['Balanced_Accuracy_Mean_SD']} | "
+                f"AUC="
+                f"{record['ROC_AUC_Mean_SD']}"
+            )
+
+
+# ================================================================
+# SAVE RESULTS
+# ================================================================
+
+results_df = pd.DataFrame(results)
+
+results_df.to_csv(
+    OUTPUT_FILE,
+    index=False,
+    encoding="utf-8-sig",
+)
+
+print(
+    "\nResults saved successfully to:"
+)
+print(OUTPUT_FILE)
